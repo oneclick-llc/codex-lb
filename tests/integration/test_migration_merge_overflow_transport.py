@@ -149,7 +149,7 @@ def branch_database(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[
         engine.dispose()
 
 
-def test_overflow_transport_merge_is_the_only_head_with_both_original_parents(tmp_path: Path) -> None:
+def test_overflow_transport_merge_is_on_single_head_path_with_both_original_parents(tmp_path: Path) -> None:
     config = _build_alembic_config(f"sqlite+aiosqlite:///{tmp_path / 'graph.sqlite'}")
     script = ScriptDirectory.from_config(config)
     # Later revisions build on the merge; the graph must still have one head
@@ -192,6 +192,10 @@ def test_populated_parent_upgrade_and_direct_downgrades_preserve_both_branches(
     for column in added_columns:
         backfilled = {row.pop(column) for row in merged_settings}
         assert len(backfilled) == 1, (column, backfilled)
+        # The restored reset warm-up threshold is this branch's own addition: it
+        # must land on the requested 0.0 default instead of merely being uniform.
+        if column == "limit_warmup_reset_threshold_percent":
+            assert backfilled == {0.0}, (column, backfilled)
     # Revisions after the merge also *retire* dashboard_settings columns (the
     # legacy credential trio, once `dashboard_users` became the only authority).
     # A column that no longer exists carries no per-row state either, and it is
@@ -216,7 +220,11 @@ def test_populated_parent_upgrade_and_direct_downgrades_preserve_both_branches(
     # schema empty, so seed it in every starting state and the direct-downgrade
     # cases all run with retained settings and non-empty pins.
     command.downgrade(_build_alembic_config(database.url), _MERGE)
-    assert _revisions(database.engine) == (_MERGE,)
+    at_merge_revisions = _revisions(database.engine)
+    assert _MERGE in at_merge_revisions
+    # Later merge revisions can join independent branches. Downgrading this
+    # branch must preserve those unrelated heads and their schema.
+    other_heads = set(at_merge_revisions) - {_MERGE}
     with database.engine.begin() as connection:
         _seed_overflow(connection)
     at_merge = _state(database.engine)
@@ -229,12 +237,12 @@ def test_populated_parent_upgrade_and_direct_downgrades_preserve_both_branches(
         # A direct downgrade to either immediate parent executes only the
         # no-op merge downgrade. Alembic records both unmerged parent heads;
         # it does not execute either parent's schema-removing downgrade.
-        assert _revisions(database.engine) == tuple(sorted(_PARENTS))
+        assert set(_revisions(database.engine)) == set(_PARENTS) | other_heads
         assert _state(database.engine) == at_merge
         assert check_schema_drift(database.url) == merge_drift
 
         command.upgrade(_build_alembic_config(database.url), _MERGE)
-        assert _revisions(database.engine) == (_MERGE,)
+        assert set(_revisions(database.engine)) == {_MERGE} | other_heads
         assert _state(database.engine) == at_merge
         assert check_schema_drift(database.url) == merge_drift
 

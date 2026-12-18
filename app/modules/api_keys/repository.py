@@ -333,7 +333,7 @@ class ApiKeysRepository:
         elif limit_type == LimitType.OUTPUT_TOKENS:
             value_expr = func.coalesce(RequestLog.output_tokens, RequestLog.reasoning_tokens, 0)
         elif limit_type == LimitType.COST_USD:
-            value_expr = cast(func.floor(func.coalesce(RequestLog.cost_usd, 0.0) * 1_000_000), BigInteger)
+            value_expr = cast(func.floor(func.coalesce(RequestLog.cost_usd, 0.0) * 1_000_000), BigInteger())
         else:
             return 0
 
@@ -358,6 +358,7 @@ class ApiKeysRepository:
         name: str | _Unset = _UNSET,
         allowed_models: str | None | _Unset = _UNSET,
         apply_to_codex_model: bool | _Unset = _UNSET,
+        auto_enable_astra_notes: bool | _Unset = _UNSET,
         enforced_model: str | None | _Unset = _UNSET,
         enforced_reasoning_effort: str | None | _Unset = _UNSET,
         allowed_reasoning_efforts: str | None | _Unset = _UNSET,
@@ -393,6 +394,9 @@ class ApiKeysRepository:
         if apply_to_codex_model is not _UNSET:
             assert isinstance(apply_to_codex_model, bool)
             row.apply_to_codex_model = apply_to_codex_model
+        if auto_enable_astra_notes is not _UNSET:
+            assert isinstance(auto_enable_astra_notes, bool)
+            row.auto_enable_astra_notes = auto_enable_astra_notes
         if enforced_model is not _UNSET:
             assert enforced_model is None or isinstance(enforced_model, str)
             row.enforced_model = enforced_model
@@ -755,6 +759,20 @@ class ApiKeysRepository:
                 )
             )
 
+    async def update_reservation_item_reserved_delta(
+        self,
+        reservation_id: str,
+        *,
+        limit_id: int,
+        reserved_delta: int,
+    ) -> None:
+        await self._session.execute(
+            update(ApiKeyUsageReservationItem)
+            .where(ApiKeyUsageReservationItem.reservation_id == reservation_id)
+            .where(ApiKeyUsageReservationItem.limit_id == limit_id)
+            .values(reserved_delta=reserved_delta)
+        )
+
     async def get_usage_reservation(self, reservation_id: str) -> UsageReservationData | None:
         result = await self._session.execute(
             select(ApiKeyUsageReservation)
@@ -868,6 +886,7 @@ class ApiKeysRepository:
         output_tokens: int | None,
         cached_input_tokens: int | None,
         cost_microdollars: int | None,
+        cache_write_input_tokens: int | None = None,
     ) -> None:
         # Reservation accounting keeps full commit durability. Settlement
         # (finalize/fail/release) is what puts completed-request usage on the
@@ -885,6 +904,7 @@ class ApiKeysRepository:
                 output_tokens=output_tokens,
                 cached_input_tokens=cached_input_tokens,
                 cost_microdollars=cost_microdollars,
+                cache_write_input_tokens=cache_write_input_tokens,
             )
         )
 

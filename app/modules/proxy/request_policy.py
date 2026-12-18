@@ -6,8 +6,9 @@ from typing import NamedTuple
 
 from pydantic import ValidationError
 
+from app.core.clients.proxy import ProxyResponseError
 from app.core.errors import OpenAIErrorEnvelope, openai_error
-from app.core.exceptions import ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed
+from app.core.exceptions import ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed, ProxyUpstreamError
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.model_registry import ModelRegistry, canonical_service_tier_value, get_model_registry
 from app.core.openai.requests import (
@@ -29,6 +30,8 @@ from app.core.utils.request_id import get_request_id
 from app.db.models import ModelSource
 from app.modules.api_keys.service import ApiKeyData
 from app.modules.model_sources.catalog import source_model_reasoning_levels
+from app.modules.proxy.context_codec import expand_history_input
+from app.modules.proxy.context_dispatch import context_dispatch_identity_for_request
 
 logger = logging.getLogger(__name__)
 
@@ -153,8 +156,28 @@ def validate_reasoning_effort_access(api_key: ApiKeyData | None, effort: str | N
     )
 
 
+def _client_configuration_update_efforts(input_value: JsonValue | None) -> list[str]:
+    """Return explicit effort updates in input order."""
+    efforts: list[str] = []
+    if not is_json_list(input_value):
+        return efforts
+    for item in input_value:
+        if not is_json_mapping(item) or item.get("type") != "configuration_update":
+            continue
+        item_reasoning = item.get("reasoning")
+        if not is_json_mapping(item_reasoning):
+            continue
+        item_effort = item_reasoning.get("effort")
+        if isinstance(item_effort, str) and item_effort.strip():
+            efforts.append(item_effort.strip().lower())
+    return efforts
+
+
 def _client_reasoning_effort(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
     """Return the effort selected by the client before wire normalization.
+
+    An effort in an input item is handled separately. This reads the
+    request-level selection before any configuration update applies.
 
     Cursor encodes its effort in an accepted model alias, where ``xhigh`` is
     later lowered to the upstream's ``high`` value. API-key policies are an
@@ -190,6 +213,41 @@ def _client_reasoning_effort_from_provider_aliases(
                 return extra_effort.strip().lower()
 
     return None
+
+
+def retain_configuration_update_effort(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
+    """Cache the last explicit configuration update effort on ``payload`` before input trimming."""
+    update_effort = payload._codex_lb_configuration_update_effort
+    if update_effort is None:
+        # Owner-forwarded requests are reparsed without private policy state.
+        update_efforts = _client_configuration_update_efforts(payload.input)
+        if update_efforts:
+            update_effort = update_efforts[-1]
+            payload._codex_lb_configuration_update_effort = update_effort
+    return update_effort
+
+
+def client_reasoning_effort_for_log(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
+    """Return the effective client effort for observability consumers.
+
+    ``payload._codex_lb_client_reasoning_effort`` carries the configured
+    selection for policy and source decisions, while the request-level
+    ``reasoning.effort`` stays at the value the client sent at conversation
+    start. An item-driven selection is reported in wire form; every other
+    request reports the request-level field, which already holds the value
+    sent upstream (alias materialization, enforcement and the
+    unsupported-effort fallback all land there).
+    """
+    update_effort = retain_configuration_update_effort(payload)
+    if update_effort is None:
+        return payload.reasoning.effort if payload.reasoning else None
+    normalized_effort = update_effort.strip().lower()
+    wire_effort = resolve_wire_reasoning_effort(normalized_effort)
+    if wire_effort != normalized_effort:
+        return wire_effort
+    if normalized_effort in _UNSUPPORTED_UPSTREAM_REASONING_EFFORTS:
+        return _DEFAULT_REASONING_EFFORT_FALLBACK
+    return normalized_effort
 
 
 def _materialize_provider_reasoning_effort(
@@ -279,8 +337,28 @@ def apply_api_key_enforcement(
     equal the enforced value (including after ``fast`` canonicalizes to
     ``priority``).
     """
-    client_reasoning_effort = payload._codex_lb_client_reasoning_effort or _client_reasoning_effort(payload)
+    context_identity = context_dispatch_identity_for_request(payload) if isinstance(payload, ResponsesRequest) else None
+    try:
+        payload.input = expand_history_input(
+            payload.input,
+            (payload.model_extra or {}).get("client_metadata"),
+            api_key,
+            trusted=payload._codex_lb_context_ciphertexts,
+            allow_cross_session=context_identity is not None and context_identity.enabled,
+        )
+    except ProxyResponseError as exc:
+        error = ProxyUpstreamError(
+            "Codex context result is invalid or outside this key's scope", code="context_result_invalid"
+        )
+        error.status_code = exc.status_code
+        raise error from None
+    update_efforts = _client_configuration_update_efforts(payload.input)
+    update_effort = update_efforts[-1] if update_efforts else None
+    request_reasoning_effort = payload._codex_lb_request_reasoning_effort or _client_reasoning_effort(payload)
+    client_reasoning_effort = payload._codex_lb_client_reasoning_effort or update_effort or request_reasoning_effort
+    payload._codex_lb_request_reasoning_effort = request_reasoning_effort
     payload._codex_lb_client_reasoning_effort = client_reasoning_effort
+    payload._codex_lb_configuration_update_effort = update_effort
     provider_reasoning_effort = _client_reasoning_effort_from_provider_aliases(payload)
     normalize_upstream_model_alias(payload)
 
@@ -303,8 +381,11 @@ def apply_api_key_enforcement(
             )
         payload.model = api_key.enforced_model
         if enforced_model_reasoning_effort is not None:
-            client_reasoning_effort = enforced_model_reasoning_effort
-            payload._codex_lb_client_reasoning_effort = client_reasoning_effort
+            request_reasoning_effort = enforced_model_reasoning_effort
+            payload._codex_lb_request_reasoning_effort = request_reasoning_effort
+            if not update_efforts:
+                client_reasoning_effort = enforced_model_reasoning_effort
+                payload._codex_lb_client_reasoning_effort = client_reasoning_effort
         normalize_upstream_model_alias(payload)
         if (
             responses_input_uses_lite_tools(payload.input)
@@ -320,11 +401,33 @@ def apply_api_key_enforcement(
             )
 
     if api_key.enforced_reasoning_effort is not None:
+        enforced_effort = api_key.enforced_reasoning_effort.strip().lower()
+        # Update items stay verbatim on the wire, so an item that selects a
+        # different effort would still apply upstream after enforcement. Fail
+        # closed instead of reporting an enforced value the backend overrides.
+        conflicting_effort = next((effort for effort in update_efforts if effort != enforced_effort), None)
+        if conflicting_effort is not None:
+            logger.info(
+                "api_key_reasoning_conflicts_with_update request_id=%s key_id=%s update_effort=%s enforced_effort=%s",
+                get_request_id(),
+                api_key.id,
+                conflicting_effort,
+                enforced_effort,
+            )
+            raise ProxyReasoningEffortNotAllowed(
+                f"This API key enforces reasoning effort '{enforced_effort}'; "
+                f"a configuration update asks for '{conflicting_effort}'",
+                param="reasoning.effort",
+            )
         requested_effort = payload.reasoning.effort if payload.reasoning else None
         if payload.reasoning is None:
             payload.reasoning = ResponsesReasoning(effort=api_key.enforced_reasoning_effort)
         else:
             payload.reasoning.effort = api_key.enforced_reasoning_effort
+        request_reasoning_effort = api_key.enforced_reasoning_effort
+        payload._codex_lb_request_reasoning_effort = request_reasoning_effort
+        client_reasoning_effort = api_key.enforced_reasoning_effort
+        payload._codex_lb_client_reasoning_effort = client_reasoning_effort
         if requested_effort != api_key.enforced_reasoning_effort:
             logger.info(
                 "api_key_reasoning_enforced request_id=%s key_id=%s requested_effort=%s enforced_effort=%s",
@@ -335,6 +438,8 @@ def apply_api_key_enforcement(
             )
 
     _materialize_provider_reasoning_effort(payload, provider_reasoning_effort)
+    for effort in update_efforts:
+        validate_reasoning_effort_access(api_key, effort)
     if client_reasoning_effort is not None:
         validate_reasoning_effort_access(api_key, client_reasoning_effort)
         if (
