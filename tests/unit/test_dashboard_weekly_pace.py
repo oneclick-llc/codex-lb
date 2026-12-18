@@ -479,3 +479,52 @@ def test_weekly_pace_is_unchanged_by_ewma_tail_cap_under_fleet_burn_floor() -> N
     assert full_pace.burn_rate_recent_credits_per_hour is not None
     assert full_pace.burn_rate_recent_credits_per_hour > 0
     _assert_close(tail_pace.model_dump(), full_pace.model_dump())
+
+
+def test_weekly_pace_includes_business_prolite_weekly_only_account() -> None:
+    from app.core.crypto import TokenEncryptor
+    from app.modules.accounts.mappers import build_account_summaries
+
+    account_id = "acc-biz-prolite"
+    account = Account(
+        id=account_id,
+        email="biz@example.com",
+        plan_type="self_serve_business_prolite",
+        access_token_encrypted=b"access",
+        refresh_token_encrypted=b"refresh",
+        id_token_encrypted=b"id",
+        last_refresh=NOW,
+        status=AccountStatus.ACTIVE,
+    )
+    history = _three_hour_history(account_id, final_used_percent=20.0, hourly_delta=2.0)
+    latest_primary = UsageHistory(
+        account_id=account_id,
+        used_percent=20.0,
+        recorded_at=NOW - timedelta(minutes=1),
+        window="primary",
+        reset_at=int(naive_utc_to_epoch(NOW + timedelta(days=3))),
+        window_minutes=10_080,
+    )
+    summaries = build_account_summaries(
+        accounts=[account],
+        primary_usage={account_id: latest_primary},
+        secondary_usage={},
+        encryptor=TokenEncryptor(),
+        include_auth=False,
+    )
+    assert summaries[0].capacity_credits_secondary == pytest.approx(37_800.0)
+    assert summaries[0].remaining_credits_secondary == pytest.approx(30_240.0)
+
+    pace = build_weekly_credit_pace(
+        accounts=[account],
+        account_summaries=summaries,
+        secondary_history={account_id: history},
+        now=NOW,
+        usage_refresh_interval_seconds=60,
+    )
+    assert pace is not None
+    assert pace.account_count == 1
+    assert pace.total_full_credits == pytest.approx(37_800.0)
+    assert pace.total_actual_remaining_credits == pytest.approx(30_240.0)
+    assert pace.burn_rate_recent_credits_per_hour is not None
+    assert pace.burn_rate_recent_credits_per_hour > 0

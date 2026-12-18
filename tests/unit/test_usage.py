@@ -47,7 +47,35 @@ def test_capacity_for_plan():
     assert capacity_for_plan("plus", "7d") is not None
     assert capacity_for_plan("prolite", "5h") == pytest.approx(1125.0)
     assert capacity_for_plan("prolite", "7d") == pytest.approx(37800.0)
+    assert capacity_for_plan("self_serve_business_prolite", "5h") == pytest.approx(1125.0)
+    assert capacity_for_plan("self_serve_business_prolite", "7d") == pytest.approx(37800.0)
     assert capacity_for_plan("unknown", "5h") is None
+
+
+def test_summarize_usage_window_includes_business_prolite_weekly_capacity():
+    account = Account(
+        id="acc_business_prolite",
+        email="business-prolite@example.com",
+        plan_type="self_serve_business_prolite",
+        access_token_encrypted=b"access",
+        refresh_token_encrypted=b"refresh",
+        id_token_encrypted=b"id",
+        last_refresh=utcnow(),
+        status=AccountStatus.ACTIVE,
+    )
+    row = UsageWindowRow(
+        account_id=account.id,
+        used_percent=20.0,
+        reset_at=123,
+        window_minutes=10080,
+        recorded_at=utcnow(),
+    )
+
+    summary = summarize_usage_window([row], {account.id: account}, "secondary")
+
+    assert summary.capacity_credits == pytest.approx(37800.0)
+    assert summary.used_credits == pytest.approx(7560.0)
+    assert summary.used_percent == pytest.approx(20.0)
 
 
 def test_summarize_usage_window_includes_prolite_capacity():
