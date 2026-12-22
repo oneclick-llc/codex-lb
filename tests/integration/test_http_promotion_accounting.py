@@ -19,6 +19,7 @@ from tests.integration.test_http_responses_bridge import (
 )
 from tests.integration.test_http_responses_bridge import (
     _collect_sse_events,
+    _import_account,
     _install_proxy_settings,
     _make_app_settings,
     _promotion_history,
@@ -523,3 +524,117 @@ async def test_chat_bridge_error_respects_reservation_handoff(
         # Ambiguous dispatch and accepted ownership remain the remote service's
         # responsibility; only definitive rejection permits origin release.
         assert rows[0].status == expected_status
+
+
+@pytest.mark.asyncio
+async def test_image_generation_bypass_does_not_mint_unregistered_turn_state(async_client, promotion_transport):
+    upstreams, raw_calls, _ = promotion_transport
+    await _import_account(async_client, "acc_promotion_second", "promotion2@example.com")
+    headers = {"session_id": "sess-image-gen-bypass"}
+    turn1 = await async_client.post(
+        "/backend-api/codex/responses",
+        json={
+            "model": "gpt-5.4",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+            "tools": [{"type": "image_generation"}],
+            "stream": True,
+        },
+        headers=headers,
+    )
+    assert turn1.status_code == 200, turn1.text
+    assert not upstreams
+    assert len(raw_calls) == 1
+    turn_state = turn1.headers.get("x-codex-turn-state")
+    assert turn_state is None
+
+    turn2_headers = dict(headers)
+    if turn_state is not None:
+        turn2_headers["x-codex-turn-state"] = turn_state
+    turn2 = await async_client.post(
+        "/backend-api/codex/responses",
+        json={
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+                {
+                    "type": "function_call",
+                    "id": "fc_turn1",
+                    "call_id": "call_1",
+                    "name": "shell",
+                    "arguments": "{}",
+                },
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+            ],
+            "tools": [{"type": "image_generation"}],
+            "stream": True,
+        },
+        headers=turn2_headers,
+    )
+    assert turn2.status_code == 200, turn2.text
+    assert not upstreams
+    assert len(raw_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_non_stream_image_generation_bypass_does_not_mint_unregistered_turn_state(
+    async_client, promotion_transport
+):
+    upstreams, raw_calls, _ = promotion_transport
+    response = await async_client.post(
+        "/v1/responses",
+        json={
+            "model": "gpt-5.4",
+            "input": _promotion_history(),
+            "tools": [{"type": "image_generation"}],
+            "stream": False,
+        },
+        headers={"session_id": "sess-image-gen-collect"},
+    )
+    assert response.status_code == 200, response.text
+    assert not upstreams
+    assert len(raw_calls) == 1
+    assert response.headers.get("x-codex-turn-state") is None
+
+
+@pytest.mark.asyncio
+async def test_bridged_turn_state_survives_subsequent_image_generation_bypass(async_client, promotion_transport):
+    upstreams, raw_calls, _ = promotion_transport
+    await _import_account(async_client, "acc_promotion_second", "promotion2@example.com")
+    headers = {"session_id": "sess-bridged-then-image"}
+    turn1 = await async_client.post(
+        "/backend-api/codex/responses",
+        json={
+            "model": "gpt-5.4",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+            "stream": True,
+        },
+        headers=headers,
+    )
+    assert turn1.status_code == 200, turn1.text
+    assert len(upstreams) == 1
+    turn_state = turn1.headers.get("x-codex-turn-state")
+    assert turn_state is not None and turn_state.startswith("http_turn_")
+
+    turn2 = await async_client.post(
+        "/backend-api/codex/responses",
+        json={
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+                {
+                    "type": "function_call",
+                    "id": "fc_turn1",
+                    "call_id": "call_1",
+                    "name": "shell",
+                    "arguments": "{}",
+                },
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+            ],
+            "tools": [{"type": "image_generation"}],
+            "stream": True,
+        },
+        headers={**headers, "x-codex-turn-state": turn_state},
+    )
+    assert turn2.status_code == 200, turn2.text
+    assert len(raw_calls) == 1
+    assert turn2.headers.get("x-codex-turn-state") == turn_state

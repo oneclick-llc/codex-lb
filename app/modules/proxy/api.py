@@ -294,6 +294,7 @@ from app.modules.proxy._service.observability import record_http_bridge_routing
 from app.modules.proxy._service.support import (
     _bind_propagated_capacity_startup_ready,
     _bind_propagated_capacity_startup_wait,
+    _bind_propagated_http_bridge_bypassed,
     _bind_propagated_responses_owner_forward_dispatched,
     _bind_propagated_responses_owner_forward_rejected,
     _bind_propagated_responses_service_cleanup_ready,
@@ -303,6 +304,7 @@ from app.modules.proxy._service.support import (
     _request_log_client_fields,
     _reset_propagated_capacity_startup_ready,
     _reset_propagated_capacity_startup_wait,
+    _reset_propagated_http_bridge_bypassed,
     _reset_propagated_responses_owner_forward_dispatched,
     _reset_propagated_responses_owner_forward_rejected,
     _reset_propagated_responses_service_cleanup_ready,
@@ -4673,12 +4675,12 @@ async def v1_chat_completions(
             prohibit_fast_mode=prohibit_fast_mode,
         )
     responses_payload.stream = True
+    chat_turn_state_headers: dict[str, str] = {}
     if bridge_active:
         downstream_turn_state = proxy_affinity_module.ensure_http_downstream_turn_state(request.headers)
-        rate_limit_headers = {
-            **rate_limit_headers,
-            **proxy_affinity_module.build_downstream_turn_state_response_headers(downstream_turn_state),
-        }
+        chat_turn_state_headers = proxy_affinity_module.build_downstream_turn_state_response_headers(
+            downstream_turn_state
+        )
         stream = context.service.stream_http_responses(
             responses_payload,
             request.headers,
@@ -4714,8 +4716,10 @@ async def v1_chat_completions(
     turn_clock = clock_for(context.service)
     capacity_wait_event = asyncio.Event()
     capacity_ready_event = _CapacityStartupReadyEvent(clock=turn_clock)
+    http_bridge_bypassed_event = asyncio.Event()
     capacity_wait_token = _bind_propagated_capacity_startup_wait(capacity_wait_event)
     capacity_ready_token = _bind_propagated_capacity_startup_ready(capacity_ready_event)
+    http_bridge_bypassed_token = _bind_propagated_http_bridge_bypassed(http_bridge_bypassed_event)
     try:
         stream, startup_error = await _probe_chat_stream_startup_error(
             stream,
@@ -4726,8 +4730,13 @@ async def v1_chat_completions(
             clock=turn_clock,
         )
     finally:
+        _reset_propagated_http_bridge_bypassed(http_bridge_bypassed_token)
         _reset_propagated_capacity_startup_ready(capacity_ready_token)
         _reset_propagated_capacity_startup_wait(capacity_wait_token)
+    if chat_turn_state_headers and not (
+        http_bridge_bypassed_event.is_set() and not proxy_affinity_module._turn_state_header_present(request.headers)
+    ):
+        rate_limit_headers = {**rate_limit_headers, **chat_turn_state_headers}
     if startup_error is not None:
         if cursor_compat_client and _is_context_length_startup_error(startup_error):
             if not bridge_active:
@@ -6990,8 +6999,10 @@ async def _stream_responses(
 
     probed_source = build_response_stream()
     startup_handoff_tasks: list[asyncio.Task[str]] = []
+    http_bridge_bypassed_event = asyncio.Event()
     capacity_wait_token = _bind_propagated_capacity_startup_wait(capacity_wait_event)
     capacity_ready_token = _bind_propagated_capacity_startup_ready(capacity_ready_event)
+    http_bridge_bypassed_token = _bind_propagated_http_bridge_bypassed(http_bridge_bypassed_event)
     responses_owner_forward_dispatched_token = _bind_propagated_responses_owner_forward_dispatched(
         responses_owner_forward_dispatched_event
     )
@@ -7025,6 +7036,7 @@ async def _stream_responses(
             _reset_propagated_responses_service_cleanup_ready(responses_cleanup_ready_token)
             _reset_propagated_responses_owner_forward_rejected(responses_owner_forward_rejected_token)
             _reset_propagated_responses_owner_forward_dispatched(responses_owner_forward_dispatched_token)
+            _reset_propagated_http_bridge_bypassed(http_bridge_bypassed_token)
             _reset_propagated_capacity_startup_ready(capacity_ready_token)
             _reset_propagated_capacity_startup_wait(capacity_wait_token)
     except BaseException:
@@ -7035,6 +7047,12 @@ async def _stream_responses(
         ):
             await reservation_cleanup.release(action="responses startup")
         raise
+    if (
+        http_bridge_bypassed_event.is_set()
+        and not forwarded_request
+        and not proxy_affinity_module._turn_state_header_present(effective_headers)
+    ):
+        turn_state_headers = {}
     if selector_proof_allowed and isinstance(startup_error, ProxyResponseError):
         selector_refusal_headers.update(unattempted_selector_headers(startup_error))
     if startup_error is not None:
@@ -7298,6 +7316,8 @@ async def _collect_responses(
         )
     captured_turn_state_headers: dict[str, str] = {}
     selector_refusal_headers: dict[str, str] = {}
+    http_bridge_bypassed_event = asyncio.Event()
+    http_bridge_bypassed_token = _bind_propagated_http_bridge_bypassed(http_bridge_bypassed_event)
     responses_owner_forward_dispatched_token = _bind_propagated_responses_owner_forward_dispatched(
         responses_owner_forward_dispatched_event
     )
@@ -7354,6 +7374,9 @@ async def _collect_responses(
         _reset_propagated_responses_service_cleanup_ready(responses_cleanup_ready_token)
         _reset_propagated_responses_owner_forward_rejected(responses_owner_forward_rejected_token)
         _reset_propagated_responses_owner_forward_dispatched(responses_owner_forward_dispatched_token)
+        _reset_propagated_http_bridge_bypassed(http_bridge_bypassed_token)
+    if http_bridge_bypassed_event.is_set() and not proxy_affinity_module._turn_state_header_present(request.headers):
+        turn_state_headers = {}
     if isinstance(response_payload, OpenAIResponsePayload):
         if response_payload.status == "failed":
             error_payload = _error_envelope_from_response(response_payload.error)
