@@ -1729,20 +1729,19 @@ async def test_backend_responses_image_bypass_accepts_echoed_proxy_turn_state(as
 
     first = await async_client.post("/backend-api/codex/responses", json=payload)
     assert first.status_code == 200, first.text
-    first_turn_state = first.headers.get("x-codex-turn-state")
-    assert first_turn_state is not None
-    assert first_turn_state.startswith("http_turn_")
+    assert first.headers.get("x-codex-turn-state") is None
 
+    echoed_turn_state = "http_turn_echoed_image_bypass"
     second = await async_client.post(
         "/backend-api/codex/responses",
-        headers={"x-codex-turn-state": first_turn_state},
+        headers={"x-codex-turn-state": echoed_turn_state},
         json=payload,
     )
     assert second.status_code == 200, second.text
-    assert second.headers.get("x-codex-turn-state") == first_turn_state
+    assert second.headers.get("x-codex-turn-state") == echoed_turn_state
     assert upstream_calls == [
         (raw_account_id, None),
-        (raw_account_id, first_turn_state),
+        (raw_account_id, echoed_turn_state),
     ]
 
 

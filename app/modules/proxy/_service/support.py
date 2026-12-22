@@ -149,6 +149,10 @@ _PROPAGATED_RESPONSES_OWNER_FORWARD_REJECTED: ContextVar[asyncio.Event | None] =
     "propagated_responses_owner_forward_rejected",
     default=None,
 )
+_PROPAGATED_HTTP_BRIDGE_BYPASSED: ContextVar[asyncio.Event | None] = ContextVar(
+    "propagated_http_bridge_bypassed",
+    default=None,
+)
 
 
 def _strip_blank_html_comment_lines(text: str) -> str:
@@ -442,6 +446,20 @@ def _signal_propagated_responses_owner_forward_dispatched() -> None:
 
 def _bind_propagated_responses_owner_forward_rejected(event: asyncio.Event) -> Token[asyncio.Event | None]:
     return _PROPAGATED_RESPONSES_OWNER_FORWARD_REJECTED.set(event)
+
+
+def _bind_propagated_http_bridge_bypassed(event: asyncio.Event) -> Token[asyncio.Event | None]:
+    return _PROPAGATED_HTTP_BRIDGE_BYPASSED.set(event)
+
+
+def _reset_propagated_http_bridge_bypassed(token: Token[asyncio.Event | None]) -> None:
+    _PROPAGATED_HTTP_BRIDGE_BYPASSED.reset(token)
+
+
+def _signal_propagated_http_bridge_bypassed() -> None:
+    event = _PROPAGATED_HTTP_BRIDGE_BYPASSED.get()
+    if event is not None:
+        event.set()
 
 
 def _reset_propagated_responses_owner_forward_rejected(token: Token[asyncio.Event | None]) -> None:

@@ -233,6 +233,7 @@ from app.modules.proxy._service.support import (
     _revoke_http_bridge_event_queue,
     _signal_propagated_capacity_startup_ready,
     _signal_propagated_capacity_startup_wait,
+    _signal_propagated_http_bridge_bypassed,
     _signal_propagated_responses_service_cleanup_ready,
     _ttft_event_visible_at,
     _WebSocketRequestState,
@@ -1544,6 +1545,7 @@ class _HTTPBridgeStreamingMixin:
                     failure_detail=f"response_create_estimate_bytes={payload_size_estimate_bytes}",
                 )
         if not runtime_config.enabled:
+            _signal_propagated_http_bridge_bypassed()
             stream_with_retry = cast(Callable[..., AsyncGenerator[str, None]], self._stream_with_retry)
             retry_kwargs: dict[str, Any] = {}
             if bridge_required_account_id is not None:
@@ -1746,6 +1748,7 @@ class _HTTPBridgeStreamingMixin:
                     )
         if not bridge_transport_unavailable:
             return
+        _signal_propagated_http_bridge_bypassed()
         logger.warning(
             "stream_responses http bridge upstream unavailable; retrying over http upstream transport request_id=%s",
             request_id,
